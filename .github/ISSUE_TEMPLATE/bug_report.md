@@ -30,9 +30,3 @@ assignees: tao252
 - 素材多大（超过 1GB 就别传 GitHub 了，说清编码参数即可）：
 
 **日志**
-```
-（粘贴 logs\dreamreload.log 尾部）
-```
-
-**补充**
-截图、任务管理器里 ffmpeg / python 的 CPU 占用、是否多显示器，都可以写在这里。
