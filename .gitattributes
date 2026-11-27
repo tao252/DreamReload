@@ -1,0 +1,19 @@
+# 统一换行，Windows 用户下载后 bat 也能直接跑
+* text=auto
+
+*.py   text eol=lf
+*.md   text eol=lf
+*.ini  text eol=lf
+*.bat  text eol=crlf
+*.cmd  text eol=crlf
+*.ps1  text eol=crlf
+
+# 二进制
+*.exe  binary
+*.dll  binary
+*.png  binary
+*.jpg  binary
+*.ico  binary
+*.mp4  binary
+*.m2v  binary
+*.wmv  binary

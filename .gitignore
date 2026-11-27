@@ -1,0 +1,13 @@
+# DreamReload
+__pycache__/
+*.pyc
+build/
+dist/
+logs/
+*.log
+# ffmpeg 是外部程序，不进仓库（见 README「获取 ffmpeg」）
+vendor/ffmpeg.exe
+vendor/ffprobe.exe
+# 本地配置（含上次播放的路径）不提交
+config_local.ini
+*.spec
