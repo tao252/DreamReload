@@ -1,13 +1,16 @@
+# v1.1.0
 """config —— 运行期配置数据类、config.ini 读写，外加项目路径常量。
 
 对外接口：
     Config / Config.load(path) / Config.save(path)
     ROOT_DIR VENDOR_DIR LOG_DIR CONFIG_PATH
-    ffmpeg_path() ffprobe_path() ffmpeg_available() clamp_fps()
+    ffmpeg_path() ffprobe_path() ffmpeg_available() clamp_fps() clamp_volume()
 
 路径常量放这里是为了让 logger / probe / decoder 共用同一份。PyInstaller --onedir
 打包后根目录是 exe 所在目录（vendor 由 build.bat 复制过去），其次才是 _MEIPASS，
 优先级按「哪里真的有 vendor\\ffmpeg.exe」判定，避免打包后找不到解码器。
+
+v1.1.0 新增：volume（0–100，默认 60）。auto_pause_fullscreen 从 v1.1.0 起真正生效。
 """
 
 from __future__ import annotations
@@ -21,6 +24,7 @@ from typing import Any, Optional
 # 1080p 全屏壁纸：ffmpeg 软解 + 8.29MB/帧 的 BGRA 传输 + GDI 上屏，实测上限约 35fps，
 # 所以界面只给到 30（24 是默认，留三分之一余量）；再往上要求超出老机器带宽。
 FPS_MIN, FPS_MAX, FPS_DEFAULT = 15, 30, 24
+VOLUME_DEFAULT = 60
 
 
 def _root_dir() -> Path:
@@ -61,6 +65,15 @@ def clamp_fps(value: Any) -> int:
     return max(FPS_MIN, min(FPS_MAX, fps))
 
 
+def clamp_volume(value: Any) -> int:
+    """音量夹成 0–100 的整数，非法值回默认 60。"""
+    try:
+        level = int(round(float(value)))
+    except (TypeError, ValueError):
+        return VOLUME_DEFAULT
+    return max(0, min(100, level))
+
+
 def _as_bool(raw: Any, default: bool) -> bool:
     """ini 布尔宽容解析：1/true/yes/on 为真，0/false/no/off 为假，其余用默认。"""
     if raw is None:
@@ -79,12 +92,13 @@ def _flag(value: bool) -> str:
 
 @dataclass
 class Config:
-    """可持久化设置。auto_pause_fullscreen 是 v0.2 的接口位，v0.1 只存不生效。"""
+    """可持久化设置。auto_pause_fullscreen 从 v1.1.0 起真正生效（T3）。"""
 
     video_path: str = ""
     fps: int = FPS_DEFAULT
     loop: bool = True
     mute: bool = True
+    volume: int = VOLUME_DEFAULT
     auto_pause_fullscreen: bool = False
     start_minimized: bool = True
     path: Optional[Path] = field(default=None, repr=False, compare=False)
@@ -104,6 +118,7 @@ class Config:
         cfg.fps = clamp_fps(parser.get("video", "fps", fallback=FPS_DEFAULT))
         cfg.loop = _as_bool(parser.get("video", "loop", fallback=None), True)
         cfg.mute = _as_bool(parser.get("video", "mute", fallback=None), True)
+        cfg.volume = clamp_volume(parser.get("video", "volume", fallback=VOLUME_DEFAULT))
         cfg.auto_pause_fullscreen = _as_bool(
             parser.get("render", "auto_pause_fullscreen", fallback=None), False)
         cfg.start_minimized = _as_bool(
@@ -119,7 +134,8 @@ class Config:
             return
         parser = configparser.ConfigParser()
         parser["video"] = {"path": self.video_path, "fps": str(self.fps),
-                           "loop": _flag(self.loop), "mute": _flag(self.mute)}
+                           "loop": _flag(self.loop), "mute": _flag(self.mute),
+                           "volume": str(clamp_volume(self.volume))}
         parser["render"] = {"auto_pause_fullscreen": _flag(self.auto_pause_fullscreen)}
         parser["app"] = {"start_minimized": _flag(self.start_minimized)}
         try:
@@ -128,3 +144,4 @@ class Config:
                 parser.write(fp)
         except OSError:
             pass
+

@@ -1,18 +1,15 @@
-"""decoder —— 驱动 vendor\\ffmpeg.exe 把视频解码成 BGRA 原始帧队列。
+# v1.1.0
+"""decoder —— drive vendor\\ffmpeg.exe to decode video into BGRA frames.
 
-对外接口：
-    FFmpegDecoder(path, width, height, fps, loop=True, ffmpeg_exe="")
+Public:
+    FFmpegDecoder(path, width, height, fps, loop=True, ffmpeg_exe="", rate=0)
         .start() / .stop() / .get_frame() / .set_fps(fps) / .drain()
-        .frames_dropped() / .is_alive() / .error / .frame_size
-    lingering_pids() -> list[int]      # 退出流程用来确认没有残留 ffmpeg
+        .frames_dropped() / .frames_total() / .is_alive() / .error / .frame_size
+    lingering_pids() -> list[int]
 
-要点（都是坑）：
-- 零第三方依赖：subprocess + threading + queue
-- 管道 read 不保证一次读满，必须累积到 w*h*4 才交帧，否则画面撕裂、颜色错位
-- 队列 maxsize=2 且入队阻塞：靠队列满把管道堵住，让 ffmpeg 的解码速度跟着消费端走
-  （丢帧式入队会让 ffmpeg 按 CPU 上限空转，1080p 能吃掉一整个核）
-- stderr 必须有线程一直读，否则缓冲区满会把 ffmpeg 卡死
-- -stream_loop 对部分裸流（DreamScene m2v）会报错退出，此时退回「进程结束即重开」
+rate (v1.1.0): 0 = decode paced by fps (default); >0 = keep the source cadence
+(no -r in the command line) so non-looping playback stays at original speed
+and the audio track lines up.
 """
 
 from __future__ import annotations
@@ -55,16 +52,18 @@ class FFmpegDecoder:
     """一个视频文件对应一个实例；stop() 之后可再次 start()。"""
 
     def __init__(self, path: str, width: int, height: int, fps: int,
-                 loop: bool = True, ffmpeg_exe: str = "") -> None:
+                 loop: bool = True, ffmpeg_exe: str = "", rate: int = 0) -> None:
         self.path = str(path)
         self.width = max(2, int(width))
         self.height = max(2, int(height))
         self.loop = bool(loop)
+        self._rate_override = max(0, int(rate))   # v1.1.0：0 = 按 fps，>0 = 按素材节奏
+        self._frame_total = 0                     # v1.1.0：读线程累计产出帧数（音频对齐用）
         self.ffmpeg_exe = str(ffmpeg_exe) or str(cfg_mod.ffmpeg_path())
         self.frame_size = self.width * self.height * BYTES_PER_PIXEL
         self.error = ""
         self._fps = cfg_mod.clamp_fps(fps)
-        self._active_rate = self._fps            # 当前子进程实际使用的 -r
+        self._active_rate = self._rate_override or self._fps   # 当前子进程实际用的 -r
         self._pending_rate: Optional[int] = None
         self._pending_at = 0.0
         self._queue: "queue.Queue[int]" = queue.Queue(maxsize=QUEUE_DEPTH)
@@ -160,6 +159,18 @@ class FFmpegDecoder:
     def frames_dropped(self) -> int:
         return self._dropped
 
+    def frames_total(self) -> int:
+        """读线程累计产出的帧数（v1.1.0：音频用它换算视频位置）。"""
+        return self._frame_total
+
+    @property
+    def active_rate(self) -> int:
+        """当前管道每秒产出多少帧 = 每帧对应多少媒体毫秒（音频对齐必须用它）。
+
+        v1.1.0-fix：-r 是几，一帧就正好是 1/几 秒媒体时间，与素材原始帧率无关。
+        """
+        return max(1, int(self._active_rate))
+
     def drain(self) -> None:
         """丢弃积压帧并归还全部缓冲，暂停→继续时不先播一段旧画面。"""
         while True:
@@ -178,6 +189,8 @@ class FFmpegDecoder:
         """
         target = cfg_mod.clamp_fps(fps)
         self._fps = target
+        if self._rate_override:
+            return                       # 按素材节奏解码时不热切（会打乱音频对齐）
         if target > self._active_rate:
             self._pending_rate = target
             self._pending_at = time.monotonic()
@@ -193,8 +206,11 @@ class FFmpegDecoder:
             cmd += ["-stream_loop", "-1"]        # 放在 -i 之前才是输入侧无限循环
         vf = (f"scale={self.width}:{self.height}:force_original_aspect_ratio=increase,"
               f"crop={self.width}:{self.height}")   # 先填满再居中裁，绝不出黑边
-        return cmd + ["-i", self.path, "-vf", vf, "-r", str(rate),
-                      "-f", "rawvideo", "-pix_fmt", "bgra", "-"]
+        tail = ["-vf", vf]
+        if rate > 0:
+            tail += ["-r", str(rate)]
+        return cmd + ["-i", self.path] + tail + [
+            "-f", "rawvideo", "-pix_fmt", "bgra", "-"]
 
     def _spawn(self, rate: int, use_stream_loop: bool) -> Optional[subprocess.Popen]:
         try:
@@ -316,6 +332,7 @@ class FFmpegDecoder:
                     idx = None
                     reason = "stop"
                     break
+                self._frame_total += 1               # v1.1.0：产出计数（音频对齐用）
                 idx = None
                 mv = None
         except (OSError, ValueError):
@@ -382,3 +399,4 @@ class FFmpegDecoder:
                 proc.stdout.close()
             except OSError:
                 pass
+

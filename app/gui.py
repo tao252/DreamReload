@@ -1,15 +1,18 @@
-"""gui —— tkinter 主窗口：拖放/选择视频、帧率滑杆、循环与静音开关、应用与停止。
+# v1.1.0
+"""gui —— tkinter 主窗口：拖放/选择视频、帧率滑杆、音量、循环/静音/全屏开关、应用与停止。
 
 对外接口：
     MainWindow(player, config, logger, on_quit)
         .run() -> None             # 必须主线程调用（内部跑 mainloop）
         .show() / .pick_file()     # 托盘线程调用，内部已切回主线程
-        .set_status(text) / .warn(text)
+        .set_status(text) / .warn(text) / .set_fullscreen_hold(bool)
         .shutdown() -> None
 
 拖放依赖 tkinterdnd2（可选）：装了能直接把文件拖进窗口，没装就退化成「点虚线框
 选文件」，两种情况都能用，绝不因为缺包启动失败。关窗口 = 有托盘就 withdraw()
 收进托盘，没装托盘包就 iconify() 最小化到任务栏，进程和播放都不停。
+
+v1.1.0 新增：音量滑杆（0–100）、静音开关真正生效、全屏自动暂停勾选框。
 """
 
 from __future__ import annotations
@@ -26,9 +29,9 @@ from . import (APP_NAME, AUTHOR, COPYRIGHT, FEEDBACK_EMAIL, REPO_URL, SUMMARY,
 from . import config as cfg_mod
 from .probe import probe
 
-WIDTH, HEIGHT = 520, 340
+WIDTH, HEIGHT = 540, 400
 PAD = 14
-DROP_W, DROP_H = WIDTH - 2 * PAD, 92
+DROP_W, DROP_H = WIDTH - 2 * PAD, 88
 FONT = ("Microsoft YaHei UI", 10)
 FILE_TYPES = [("视频文件", "*.mp4 *.m4v *.mov *.mkv *.webm *.wmv *.asf *.m2v *.mpg "
                "*.mpeg *.m1v *.ts *.flv *.avi"), ("所有文件", "*.*")]
@@ -52,6 +55,7 @@ class MainWindow:
         self.tray_available = True            # main.py 按 Tray.available 改写
         self._use_dnd = DND_AVAILABLE
         self._quitting = False
+        self._fullscreen = False              # 全屏自动暂停是否正在生效（状态行显示用）
         self.root = self._make_root()
         self.root.title(f"{APP_NAME} v{__version__} —— 把视频变成桌面壁纸")
         self.root.geometry(f"{WIDTH}x{HEIGHT}")
@@ -74,12 +78,12 @@ class MainWindow:
     def _build(self) -> None:
         self.drop = tk.Canvas(self.root, width=DROP_W, height=DROP_H, bg="#fbfcfd",
                               highlightthickness=0)
-        self.drop.pack(padx=PAD, pady=PAD)
+        self.drop.pack(padx=PAD, pady=(PAD, 8))
         self.drop.create_rectangle(2, 2, DROP_W - 2, DROP_H - 2, outline="#9aa3b2",
                                    dash=(6, 4))
-        self.drop.create_text(DROP_W // 2, DROP_H // 2 - 14, text="拖入视频，或点击选择",
+        self.drop.create_text(DROP_W // 2, DROP_H // 2 - 12, text="拖入视频，或点击选择",
                               fill="#3d4450", font=("Microsoft YaHei UI", 12, "bold"))
-        self.drop.create_text(DROP_W // 2, DROP_H // 2 + 12, fill="#7b8494", font=FONT,
+        self.drop.create_text(DROP_W // 2, DROP_H // 2 + 14, fill="#7b8494", font=FONT,
                               text="支持 MP4/H.264 · DreamScene .m2v 裸流 · .wmv" if self._use_dnd
                                    else "未装 tkinterdnd2，点此选择文件（支持格式同上）")
         self.drop.bind("<Button-1>", lambda _e: self.pick_file())
@@ -93,18 +97,31 @@ class MainWindow:
         row.pack(fill="x", padx=PAD, pady=2)
         tk.Label(row, text="帧率", bg="#f4f5f7", font=FONT).pack(side="left")
         self.fps_scale = tk.Scale(row, from_=cfg_mod.FPS_MIN, to=cfg_mod.FPS_MAX,
-                                  orient="horizontal", length=250, showvalue=False,
+                                  orient="horizontal", length=230, showvalue=False,
                                   command=self._on_fps, bg="#f4f5f7",
                                   troughcolor="#dfe3ea", highlightthickness=0)
         self.fps_scale.pack(side="left", padx=8)
         self.fps_label = tk.Label(row, bg="#f4f5f7", width=7, anchor="w", font=FONT)
         self.fps_label.pack(side="left")
 
+        vol = tk.Frame(self.root, bg="#f4f5f7")
+        vol.pack(fill="x", padx=PAD, pady=2)
+        tk.Label(vol, text="音量", bg="#f4f5f7", font=FONT).pack(side="left")
+        self.volume_scale = tk.Scale(vol, from_=0, to=100, orient="horizontal", length=230,
+                                     showvalue=False, command=self._on_volume,
+                                     bg="#f4f5f7", troughcolor="#dfe3ea",
+                                     highlightthickness=0)
+        self.volume_scale.pack(side="left", padx=8)
+        self.volume_label = tk.Label(vol, bg="#f4f5f7", width=7, anchor="w", font=FONT)
+        self.volume_label.pack(side="left")
+
         opts = tk.Frame(self.root, bg="#f4f5f7")
         opts.pack(fill="x", padx=PAD, pady=2)
         self.loop_var = tk.BooleanVar()
         self.mute_var = tk.BooleanVar()
-        for text, var in (("循环播放", self.loop_var), ("静音（本版本不解码音频）", self.mute_var)):
+        self.fs_var = tk.BooleanVar()
+        for text, var in (("循环播放", self.loop_var), ("静音", self.mute_var),
+                          ("全屏时自动暂停贴图", self.fs_var)):
             tk.Checkbutton(opts, text=text, variable=var, command=self._on_options,
                            bg="#f4f5f7", activebackground="#f4f5f7", font=FONT)\
                 .pack(side="left")
@@ -136,8 +153,19 @@ class MainWindow:
             self.info_var.set(os.path.basename(self.config.video_path))
         self.fps_scale.set(self.config.fps)
         self.fps_label.config(text=f"{self.config.fps} fps")
+        self.volume_scale.set(self.config.volume)
+        self.volume_label.config(text=f"{self.config.volume}%")
         self.loop_var.set(self.config.loop)
         self.mute_var.set(self.config.mute)
+        self.fs_var.set(self.config.auto_pause_fullscreen)
+        self._sync_volume_state()
+
+    def _sync_volume_state(self) -> None:
+        """静音时音量滑杆置灰：免得用户拖了半天以为没反应。"""
+        try:
+            self.volume_scale.config(state="disabled" if self.mute_var.get() else "normal")
+        except tk.TclError:
+            pass
 
     # --- 主线程事件 ---------------------------------------------------------
     def _on_drop(self, event) -> None:
@@ -159,12 +187,21 @@ class MainWindow:
         self.fps_label.config(text=f"{fps} fps")
         self.player.set_fps(fps)              # 即时生效，运行中不重开解码器
 
+    def _on_volume(self, value: str) -> None:
+        volume = cfg_mod.clamp_volume(value)
+        self.volume_label.config(text=f"{volume}%")
+        self.player.set_volume(volume)        # 即时生效
+
     def _on_options(self) -> None:
         self.config.loop = bool(self.loop_var.get())
         self.config.mute = bool(self.mute_var.get())
+        self.config.auto_pause_fullscreen = bool(self.fs_var.get())
+        self._sync_volume_state()
+        self.player.set_mute(self.config.mute)                    # 立刻生效
+        self.player.set_auto_pause_fullscreen(self.config.auto_pause_fullscreen)
         self.config.save(cfg_mod.CONFIG_PATH)
         if self.player.state in ("playing", "paused"):
-            self._set_status("循环开关在下次「应用」时生效（本版本不重开解码器）")
+            self.set_status("静音/全屏选项已立即生效；循环开关在下次「应用」时生效")
 
     def _on_apply(self) -> None:
         if not self.config.video_path:
@@ -208,6 +245,41 @@ class MainWindow:
 
     def warn(self, text: str) -> None:
         self._post(lambda: self.warn_var.set(text))
+
+    def set_fullscreen_hold(self, hold: bool) -> None:
+        """全屏自动暂停生效时把状态行改成提示（不覆盖"播放中"以外的东西）。"""
+        def apply() -> None:
+            self._fullscreen = bool(hold)
+            if hold:
+                self._set_status("检测到全屏应用，已暂停贴图")
+            elif self.player.state == "playing":
+                self._set_status("播放中")
+        self._post(apply)
+
+    def window_handles(self) -> list[int]:
+        """本程序全部顶层窗口句柄（全屏判定要把自己排除掉）。"""
+        try:
+            from . import win32            # 只为了拿 GW_OWNER 常量
+            handles = [int(self.root.winfo_id())]
+            try:
+                frame = self.root.wm_frame()
+                if frame:
+                    handles.append(int(frame, 16) if isinstance(frame, str) else int(frame))
+            except (tk.TclError, ValueError):
+                pass
+            while handles:
+                owner = int(win32.user32.GetWindow(win32.wintypes.HWND(handles[-1]),
+                                                   win32.GW_OWNER) or 0)
+                if not owner:
+                    break
+                handles.append(owner)
+            unique: list[int] = []
+            for hwnd in handles:
+                if hwnd and hwnd not in unique:
+                    unique.append(hwnd)
+            return unique
+        except (tk.TclError, ValueError, OSError):
+            return []
 
     def about(self) -> None:
         self._post(self._show_about)
@@ -276,6 +348,9 @@ class MainWindow:
         messagebox.showinfo(
             f"关于 {APP_NAME}",
             f"{APP_NAME} v{__version__}\n{SUMMARY}\n\n"
+            f"音频：默认静音，取消勾选「静音」即可出声，音量滑杆 0–100\n"
+            f"全屏：勾选「全屏时自动暂停贴图」后，全屏游戏/视频时壁纸停止刷新\n"
+            f"ffprobe：把 ffprobe.exe 放进 vendor\\ 才能看到分辨率/时长/音轨\n\n"
             f"作者：{AUTHOR}\n"
             f"GitHub：{REPO_URL}\n"
             f"问题反馈：{FEEDBACK_EMAIL}\n\n"
@@ -291,3 +366,4 @@ class MainWindow:
             self.root.destroy()
         except tk.TclError:
             pass
+

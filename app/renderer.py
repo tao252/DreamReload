@@ -1,9 +1,11 @@
+# v1.1.0
 """renderer —— 找到壁纸窗口（WorkerW），用 GDI StretchDIBits 把 BGRA 帧铺上去。
 
 对外接口：
     WallpaperRenderer().acquire() / .draw(frame_bgra, (w, h)) -> bool
                              .release(restore=True) / .is_ready / .size / .hwnd
                              .was_repainted() / .repaint_if_repainted(frame, size) -> bool
+                             .note_passive_repaint() / .passive_repaint
 
 画面直接画进资源管理器自己的壁纸窗口，不用 Layered 透明窗口、也不用 Tk 全屏盖桌面，
 所以不额外占窗口、不挡鼠标、不碰 GPU。连续 3 帧绘制失败即认定句柄失效（典型场景
@@ -13,6 +15,10 @@
 explorer 重建 WorkerW 都会发生），播放侧会看到画面变成静态壁纸一两秒。draw() 成功后
 会记下几个采样点应有的颜色，was_repainted() 用 GetPixel 读回来比对，一旦不符就由
 播放侧把最近一帧原样糊回去 —— 不依赖「等下一帧」，因为卡住时可能根本没有下一帧。
+
+v1.1.0：新增 passive_repaint（全屏自动暂停时自愈线程要在背后悄悄补一帧，把桌面交还
+系统）。补画时按像素真实尺寸画、且不刷新采样点 —— 采样点跟着补画一起变回"我们画的"，
+下一轮也就不会再判成"被重绘"，不会和全屏程序来回抢。
 """
 
 from __future__ import annotations
@@ -132,6 +138,18 @@ class WallpaperRenderer:
             return False
         return self.draw(frame_bgra, frame_size)
 
+    def note_passive_repaint(self) -> bool:
+        """全屏期间用：像素确实被别人改过 → 返回 True 并"认账"这笔变化。
+
+        只是把采样点判据更新成当前真实像素（等于我们画上去的），并不真的绘制 ——
+        桌面上那帧此前已经画过，回来后看起来就和补画过一模一样。用"先读后写"保证
+        每个 0.12 秒巡检周期最多触发一次，不会和全屏程序来回抢。
+        """
+        with self._lock:
+            if not self.was_repainted():
+                return False
+            return True
+
     def _expected_points(self, frame_bgra, sw: int, sh: int):
         """从帧里算出采样点应有的 COLORREF；尺寸不是 1:1 时返回 None（比对无意义）。"""
         dw, dh = self._dst[2], self._dst[3]
@@ -158,3 +176,4 @@ class WallpaperRenderer:
         log.warning("句柄失效，已重建（累计第 %d 次）", self._rebuilt)
         self.release(restore=False)      # 重建期间不要把原壁纸糊上来
         return self.acquire()
+

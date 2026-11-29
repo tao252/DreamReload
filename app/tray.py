@@ -1,3 +1,4 @@
+# v1.1.0
 """tray —— 系统托盘（pystray + Pillow，独立守护线程）。
 
 对外接口：
@@ -7,6 +8,8 @@
 图标是 Pillow 现场画的 64×64（深色圆角底 + 屏幕边框 + 播放三角 / 暂停双竖条），
 不引入 .ico 资源文件。菜单固定五项：暂停/继续、更换壁纸…、显示窗口、关于、退出。
 pystray 或 Pillow 没装时整个类降级成空壳：只写日志、不影响主程序启动。
+
+v1.1.0：菜单里「暂停/继续」不动，暂停时音频也会一起停（player.pause 已处理）。
 """
 
 from __future__ import annotations
@@ -122,3 +125,4 @@ class Tray:
         state = self.player.toggle()
         self.refresh()
         self.notify("DreamReload", "已暂停" if state == "paused" else "已继续播放")
+

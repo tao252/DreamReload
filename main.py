@@ -1,11 +1,14 @@
-"""DreamReload v1.0.0 入口。
+# v1.1.0
+"""main —— DreamReload 入口。
 
 启动顺序（固定，不能调换）：
     set_dpi_aware() → 单实例互斥量 → setup_logging() → Config.load()
     → renderer/player/gui/tray → 启动（start_minimized 为真就不弹窗）→ 自动续播
 
-退出顺序见 App._finish()：停播放 → 确认 ffmpeg 子进程 poll() 非 None → 存配置
-→ 释放渲染 → 关窗口 → 移除托盘 → 主线程退出。
+退出顺序见 App._finish()：停播放（含音频管道）→ 确认 ffmpeg 子进程 poll() 非 None
+→ 存配置 → 释放渲染 → 关窗口 → 移除托盘 → 主线程退出。
+
+v1.1.0：把主窗口句柄交给 player，全屏自动暂停判定时要排除自己。
 """
 
 from __future__ import annotations
@@ -16,6 +19,7 @@ import threading
 import traceback
 from typing import Callable
 
+from app import (APP_NAME, README_HINT, __version__)
 from app import config as cfg_mod
 from app import win32
 from app.gui import MainWindow
@@ -82,6 +86,7 @@ class App:
         self.gui.notifier = self.tray_notify
         self.tray = Tray(self.player, self.gui, self.config, self.on_quit)
         self.gui.tray_available = self.tray.available    # 没托盘时关窗口改为最小化
+        self.player.on_windows(self.gui.window_handles())  # 全屏判定时排除自己的窗口
         self._cleanup = threading.Event()
         self._quitting = False
         self._ffmpeg_ok = cfg_mod.ffmpeg_available()
@@ -91,10 +96,12 @@ class App:
         if not self.tray.available:
             self.gui.warn("提示：未安装 pystray/Pillow，托盘不可用，关闭窗口会最小化到任务栏")
         if not self._ffmpeg_ok:
-            msg = f"未找到 {cfg_mod.ffmpeg_path()}，请放入 ffmpeg 静态版后重试（下载见 README）"
+            msg = f"未找到 {cfg_mod.ffmpeg_path()}，请放入 ffmpeg 静态版后重试"
             _log.error(msg)
             self.gui.warn("⚠ " + msg)
             self.tray_notify("DreamReload 缺少 ffmpeg", msg)
+        if not cfg_mod.ffprobe_path().is_file():
+            self.gui.warn(f"提示：{README_HINT}")
         # 没有可续播的壁纸时即使配了最小化也要把窗口弹出来，否则用户找不到入口；
         # 托盘不可用时同理，藏起来就再也点不回来
         if (not self.config.start_minimized or not self.config.video_path
@@ -109,6 +116,9 @@ class App:
             else:
                 _log.warning("续播失败：%s", self.player.message)
                 self.gui.set_status(f"续播失败：{self.player.message}")
+        _log.info("%s v%s 已就绪：音频=%s 音量=%d 全屏自动暂停=%s", APP_NAME, __version__,
+                  "静音" if self.config.mute else "开启", self.config.volume,
+                  self.config.auto_pause_fullscreen)
         self.gui.run()
         # 主线程等清理线程把子进程和托盘处理完，别提前把守护线程带走
         self._cleanup.wait(timeout=8.0)
@@ -135,7 +145,7 @@ class App:
         threading.Thread(target=self._finish, name="dr-quit", daemon=True).start()
 
     def _finish(self) -> None:
-        _safe("停止播放失败", self.player.stop)
+        _safe("停止播放失败", self.player.stop)      # 里面已含音频 stop（杀管道、关 waveOut）
         left = self.player.lingering_pids()
         if left:
             _log.warning("仍有 ffmpeg 子进程未退出：%s", left)
@@ -156,7 +166,7 @@ def main() -> int:
     win32.set_dpi_aware()
     _log = setup_logging(cfg_mod.LOG_DIR)
     sys.excepthook = _excepthook
-    _log.info("=== DreamReload 启动 === python=%s frozen=%s root=%s",
+    _log.info("=== DreamReload v%s 启动 === python=%s frozen=%s root=%s", __version__,
               sys.version.split()[0], getattr(sys, "frozen", False), cfg_mod.ROOT_DIR)
     if not acquire_single_instance():
         return 0
@@ -167,6 +177,8 @@ def main() -> int:
         return 1
     finally:
         release_lock()
+
+
 
 
 if __name__ == "__main__":

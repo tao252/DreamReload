@@ -1,3 +1,4 @@
+# v1.1.0
 """win32 —— user32 / gdi32 / kernel32 的 ctypes 薄封装，项目全部 Win32 依赖在此。
 
 对外接口：
@@ -7,6 +8,7 @@
     send_message_timeout(hwnd, msg, w, l, timeout_ms) -> bool
     acquire_mutex(name) -> (handle, already_exists) / release_mutex(handle)
     enum_top_windows(predicate) / get_last_error() / user32 / gdi32 / wintypes
+    fullscreen_window(ignore=()) -> (hwnd, pid, title) | None   # 前台独占全屏检测
 
 不含任何播放或界面逻辑。
 """
@@ -15,7 +17,7 @@ from __future__ import annotations
 
 import ctypes
 from ctypes import wintypes
-from typing import Callable, Optional
+from typing import Callable, Iterable, Optional
 
 user32 = ctypes.WinDLL("user32", use_last_error=True)
 gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
@@ -28,6 +30,10 @@ SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN = 78, 79  # 虚拟桌面总宽/高
 
 # 窗口、消息与 GDI 常量
 GW_HWNDNEXT = 2                 # GetWindow：Z 序下一个顶层窗口
+GW_OWNER = 4                    # GetWindow：所有者窗口，有主的窗口不算独占全屏
+GWL_STYLE = -16                 # GetWindowLong：窗口样式
+WS_CHILD = 0x40000000           # 子窗口
+WS_CAPTION = 0x00C00000         # 有标题栏（无边框全屏游戏没有）
 SMTO_NORMAL = 0x0000            # SendMessageTimeout：正常阻塞模式
 WM_WORKERW_TRIGGER = 0x052C     # 发给 Progman，令资源管理器派生承载壁纸的 WorkerW
 DIB_RGB_COLORS = 0              # 调色板为绝对 RGB
@@ -43,13 +49,15 @@ RDW_ALLCHILDREN = 0x0080        # 连同子窗口一起
 RDW_UPDATENOW = 0x0100          # 立刻更新，不等到空闲
 
 __all__ = ["SM_XVIRTUALSCREEN", "SM_YVIRTUALSCREEN", "SM_CXVIRTUALSCREEN",
-           "SM_CYVIRTUALSCREEN", "GW_HWNDNEXT", "SMTO_NORMAL", "DIB_RGB_COLORS", "SRCCOPY",
+           "SM_CYVIRTUALSCREEN", "GW_HWNDNEXT", "GW_OWNER", "GWL_STYLE", "WS_CHILD",
+           "WS_CAPTION", "SMTO_NORMAL", "DIB_RGB_COLORS", "SRCCOPY",
            "HALFTONE", "COLORONCOLOR", "WM_WORKERW_TRIGGER", "CREATE_NO_WINDOW",
            "user32", "gdi32", "BITMAPINFO", "set_dpi_aware", "virtual_screen_rect",
            "find_wallpaper_hwnd", "create_bitmapinfo", "stretch_dibits", "draw_dib",
            "refresh_desktop", "client_rect", "send_message_timeout", "acquire_mutex",
            "release_mutex", "enum_top_windows", "get_last_error", "wintypes",
-           "sample_pixels"]
+           "sample_pixels", "fullscreen_window", "window_classes", "window_rect",
+           "class_name", "window_title"]
 
 
 class BITMAPINFOHEADER(ctypes.Structure):
@@ -83,6 +91,7 @@ _proto(user32, "GetSystemMetrics", I, [I])
 _proto(user32, "FindWindowW", H, [wintypes.LPCWSTR, wintypes.LPCWSTR])
 _proto(user32, "FindWindowExW", H, [H, H, wintypes.LPCWSTR, wintypes.LPCWSTR])
 _proto(user32, "GetClassNameW", I, [H, wintypes.LPWSTR, I])
+_proto(user32, "GetWindowTextW", I, [H, wintypes.LPWSTR, I])
 _proto(user32, "GetWindowRect", wintypes.BOOL, [H, ctypes.POINTER(wintypes.RECT)])
 _proto(user32, "GetClientRect", wintypes.BOOL, [H, ctypes.POINTER(wintypes.RECT)])
 _proto(user32, "IsWindow", wintypes.BOOL, [H])
@@ -93,6 +102,11 @@ _proto(user32, "ReleaseDC", I, [H, wintypes.HDC])
 _proto(user32, "SetProcessDPIAware", wintypes.BOOL, [])
 _proto(user32, "SendMessageTimeoutW", wintypes.LPARAM,
        [H, U, wintypes.WPARAM, wintypes.LPARAM, U, U, ctypes.POINTER(ctypes.c_size_t)])
+_proto(user32, "GetForegroundWindow", H, [])
+_proto(user32, "GetWindow", H, [H, U])
+_proto(user32, "GetWindowLongW", wintypes.LONG, [H, I])
+_proto(user32, "GetWindowThreadProcessId", wintypes.DWORD,
+       [H, ctypes.POINTER(wintypes.DWORD)])
 _proto(gdi32, "SetStretchBltMode", I, [wintypes.HDC, I])
 _proto(gdi32, "SetBrushOrgEx", wintypes.BOOL,
        [wintypes.HDC, I, I, ctypes.POINTER(wintypes.POINT)])
@@ -160,6 +174,16 @@ def window_rect(hwnd: int) -> tuple[int, int, int, int]:
 def class_name(hwnd: int) -> str:
     buf = ctypes.create_unicode_buffer(256)
     return buf.value if user32.GetClassNameW(H(hwnd), buf, 256) else ""
+
+
+def window_title(hwnd: int) -> str:
+    buf = ctypes.create_unicode_buffer(256)
+    return buf.value if user32.GetWindowTextW(H(hwnd), buf, 256) else ""
+
+
+def window_classes(hwnds: Iterable[int]) -> list[str]:
+    """窗口句柄列表 → 类名列表（判断全屏的是不是自己的窗口时用）。"""
+    return [class_name(int(h)) for h in hwnds if h]
 
 
 def enum_top_windows(predicate: Callable[[int], bool]) -> list[int]:
@@ -322,6 +346,45 @@ def find_wallpaper_hwnd() -> Optional[int]:
     return None
 
 
+# 这些类名是桌面/任务栏/系统壳窗口，永远不算"独占全屏应用"
+_SHELL_CLASSES = ("WorkerW", "Progman", "Shell_TrayWnd", "Shell_SecondaryTrayWnd",
+                  "DV2ControlHost", "Shell_InputSwitchTopLevelWindow", "TrayNotifyWnd")
+_SHELL_TITLES = ("Program Manager", "桌面", "Desktop")
+
+
+def fullscreen_window(ignore: Iterable[int] = ()) -> Optional[tuple[int, int, str]]:
+    """前台窗口是否铺满整个虚拟桌面（独占全屏）。是则返回 (hwnd, pid, 标题)，否则 None。
+
+    判定顺序：GetForegroundWindow → 可见 → 不是子窗口 → 没有所有者窗口 → 无标题栏
+    （无边框全屏；任务栏/桌面带标题栏或属于壳类）→ 矩形盖住整个虚拟桌面。
+    ignore 里放本程序自己的窗口句柄，避免把自己误判成全屏应用。
+    """
+    try:
+        fg = int(user32.GetForegroundWindow() or 0)
+        ignore_set = {int(h) for h in ignore if h}
+        if fg and fg in ignore_set:
+            return None        # 前台是本程序：直接排除
+        if not fg or not user32.IsWindowVisible(H(fg)):
+            return None
+        if int(user32.GetWindow(fg, GW_OWNER) or 0):
+            return None
+        style = user32.GetWindowLongW(H(fg), GWL_STYLE)
+        if style & WS_CHILD or style & WS_CAPTION:
+            return None
+        if class_name(fg) in _SHELL_CLASSES:
+            return None
+        title = window_title(fg)
+        if title in _SHELL_TITLES:
+            return None
+        if not _covers_virtual_desktop(fg):
+            return None
+        pid = wintypes.DWORD(0)
+        user32.GetWindowThreadProcessId(H(fg), ctypes.byref(pid))
+        return fg, int(pid.value), title
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
 def acquire_mutex(name: str) -> tuple[Optional[int], bool]:
     """创建命名互斥量，返回 (句柄, 是否已有实例)。句柄要持有到进程退出。"""
     handle = kernel32.CreateMutexW(None, False, name)
@@ -332,3 +395,4 @@ def acquire_mutex(name: str) -> tuple[Optional[int], bool]:
 
 def release_mutex(handle: int) -> None:
     kernel32.CloseHandle(H(handle))
+
