@@ -506,20 +506,26 @@ class AudioPlayer:
             if self._out is not None:
                 self._out.apply_volume(self._volume)
 
-    def set_mute(self, mute: bool) -> None:
-        """静音：停止音频管道（省 CPU）；取消静音再按旧文件重新打开。"""
+    def set_mute(self, mute: bool, path: str = "") -> None:
+        """静音：停止音频管道（省 CPU）；取消静音再按旧文件重新打开。
+
+        v1.1.0-fix：一开始就是静音时音频从没打开过，self._path 是空的；
+        这时靠调用方把当前视频路径带进来（path），否则取消静音会什么都不做。
+        """
         mute = bool(mute)
         with self._lock:
             if mute == self._muted:
                 return
             self._muted = mute
-            path = self._path
+            if path:
+                self._path = path
+            p = self._path
         if mute:
             self._hard_stop(join=True)
             self._silent = True
             self.log.info("静音：已停止音频管道")
-        elif path:
-            self.open(path)
+        elif p:
+            self.open(p)
             self.log.info("取消静音，已恢复音频")
 
     def set_fps(self, fps: int) -> None:

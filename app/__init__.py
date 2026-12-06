@@ -1,5 +1,5 @@
-# v1.1.0
-"""DreamReload v1.1.0 —— 把视频当桌面壁纸循环播放，支持音轨。
+# v1.1.1
+"""DreamReload v1.1.1 —— 把视频当桌面壁纸循环播放，支持音轨。
 
 模块划分（依赖只能自上而下，不许反向 import）：
     win32    ctypes 声明与封装，无业务逻辑
@@ -16,7 +16,7 @@
 核心播放链路只用标准库 + ctypes + vendor\\ffmpeg.exe，零第三方依赖。
 """
 
-__version__ = "1.1.0"
+__version__ = "1.1.1"
 APP_NAME = "DreamReload"
 AUTHOR = "tao252"
 FEEDBACK_EMAIL = "77070689@qq.com"

@@ -198,7 +198,10 @@ class Player:
     def set_mute(self, mute: bool) -> None:
         """静音开关：开静音直接停音频管道（省 CPU），关静音按当前视频重新起。"""
         self.config.mute = bool(mute)
-        self.audio.set_mute(self.config.mute)
+        if self.media is not None:
+            self.audio.adopt(self.media.duration_ms,
+                             self._decoder.frames_total() if self._decoder else 0)
+        self.audio.set_mute(self.config.mute, self.current_path)
 
     def set_auto_pause_fullscreen(self, enabled: bool) -> None:
         """全屏自动暂停：勾上立刻生效（起巡检线程），取消则马上恢复贴图。"""
