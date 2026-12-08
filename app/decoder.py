@@ -1,15 +1,21 @@
-# v1.1.0
+# v1.2.0
 """decoder —— drive vendor\\ffmpeg.exe to decode video into BGRA frames.
 
 Public:
     FFmpegDecoder(path, width, height, fps, loop=True, ffmpeg_exe="", rate=0)
         .start() / .stop() / .get_frame() / .set_fps(fps) / .drain()
         .frames_dropped() / .frames_total() / .is_alive() / .error / .frame_size
+        .active_rate
     lingering_pids() -> list[int]
 
 rate (v1.1.0): 0 = decode paced by fps (default); >0 = keep the source cadence
 (no -r in the command line) so non-looping playback stays at original speed
 and the audio track lines up.
+
+set_fps（v1.2.0 屏保降频）：
+    目标低于当前供给速率时只改播放侧节流（active_rate 不变，子进程不动，即时生效）；
+    目标高于当前供给速率时才挂"热切"，由读帧线程带 RATE_SETTLE 去抖后重开一次 ffmpeg。
+    所以屏保 24fps → 6fps 这种降频不会重启任何进程。
 """
 
 from __future__ import annotations
@@ -186,8 +192,13 @@ class FFmpegDecoder:
 
         低于当前供给速率时由播放线程少取帧即可，子进程完全不动；只有需要更高供给
         速率时才重开一次 ffmpeg，并带 RATE_SETTLE 去抖，避免拖滑杆把进程打爆。
+        v1.2.0：目标帧率下限放宽到 1fps（屏保地板帧率 6 要能生效），仍按 1–60 夹；
+        高于供给速率时照旧走热切，不会因为屏保降频去重启任何进程。
         """
-        target = cfg_mod.clamp_fps(fps)
+        try:
+            target = max(1, min(60, int(round(float(fps)))))
+        except (TypeError, ValueError):
+            target = self._fps
         self._fps = target
         if self._rate_override:
             return                       # 按素材节奏解码时不热切（会打乱音频对齐）

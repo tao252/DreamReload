@@ -1,4 +1,4 @@
-# v1.1.0
+# v1.2.0
 """tray —— 系统托盘（pystray + Pillow，独立守护线程）。
 
 对外接口：
@@ -67,7 +67,7 @@ class Tray:
         if not self.available:
             self.log.warning("未安装 pystray/Pillow，托盘不可用（%s）", TRAY_IMPORT_ERROR)
             return
-        self._icon = Icon(name="DreamReload", image=make_icon(True),
+        self._icon = Icon(name="DreamReload", icon=make_icon(True),
                           title="DreamReload 动态壁纸", menu=self._menu())
         self._thread = threading.Thread(target=self._run, name="dr-tray", daemon=True)
         self._thread.start()
@@ -76,7 +76,12 @@ class Tray:
 
     def _run(self) -> None:
         try:
-            self._icon.run(setup=lambda _icon: self._ready.set())
+            # 传了自定义 setup 后，pystray 不会自动把图标置可见，必须在这里
+            # 显式 visible=True；否则线程正常、无报错，但托盘图标不上栏。
+            def _setup(icon):
+                self._ready.set()
+                icon.visible = True
+            self._icon.run(setup=_setup)
         except Exception:                # noqa: BLE001 - 托盘线程崩了不能带崩主程序
             self.log.exception("托盘线程异常退出")
 
@@ -122,6 +127,12 @@ class Tray:
         )
 
     def _toggle(self, _icon=None) -> None:
+        saver = getattr(self.gui, "saver", None)          # v1.2.0：屏保中先退屏保
+        if saver is not None and getattr(saver, "active", False):
+            try:
+                saver.begin("托盘操作")
+            except Exception:            # noqa: BLE001
+                self.log.debug("退出屏保失败", exc_info=True)
         state = self.player.toggle()
         self.refresh()
         self.notify("DreamReload", "已暂停" if state == "paused" else "已继续播放")

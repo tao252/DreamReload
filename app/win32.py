@@ -1,4 +1,4 @@
-# v1.1.0
+# v1.2.0
 """win32 —— user32 / gdi32 / kernel32 的 ctypes 薄封装，项目全部 Win32 依赖在此。
 
 对外接口：
@@ -10,12 +10,20 @@
     enum_top_windows(predicate) / get_last_error() / user32 / gdi32 / wintypes
     fullscreen_window(ignore=()) -> (hwnd, pid, title) | None   # 前台独占全屏检测
 
+v1.2.0 空闲屏保：
+    idle_seconds() -> float                     # 系统空闲秒数（GetLastInputInfo）
+    saver_window_new() -> int                   # 无边框置顶全屏窗口（在调用线程里建）
+    saver_window_alive(hwnd) / pump_messages(hwnd)   # 窗口消息泵，返回输入事件
+    saver_window_hide(hwnd) / saver_window_destroy(hwnd) / saver_window_rect(hwnd)
+    foreground_is(hwnd) / relinquish_foreground(pid) / system_saver_running()
+
 不含任何播放或界面逻辑。
 """
 
 from __future__ import annotations
 
 import ctypes
+import time
 from ctypes import wintypes
 from typing import Callable, Iterable, Optional
 
@@ -34,6 +42,9 @@ GW_OWNER = 4                    # GetWindow：所有者窗口，有主的窗口�
 GWL_STYLE = -16                 # GetWindowLong：窗口样式
 WS_CHILD = 0x40000000           # 子窗口
 WS_CAPTION = 0x00C00000         # 有标题栏（无边框全屏游戏没有）
+WS_POPUP = 0x80000000           # 弹出窗口（无边框）
+WS_EX_TOPMOST = 0x00000008      # 置顶
+WS_EX_TOOLWINDOW = 0x00000080   # 不进 Alt+Tab
 SMTO_NORMAL = 0x0000            # SendMessageTimeout：正常阻塞模式
 WM_WORKERW_TRIGGER = 0x052C     # 发给 Progman，令资源管理器派生承载壁纸的 WorkerW
 DIB_RGB_COLORS = 0              # 调色板为绝对 RGB
@@ -48,16 +59,37 @@ RDW_ERASE = 0x0004              # 重绘前擦背景
 RDW_ALLCHILDREN = 0x0080        # 连同子窗口一起
 RDW_UPDATENOW = 0x0100          # 立刻更新，不等到空闲
 
+# --- v1.2.0 屏保用到的消息与开关 ---
+WM_CLOSE = 0x0010
+WM_NCDESTROY = 0x0082
+WM_KEYDOWN, WM_KEYUP = 0x0100, 0x0101
+WM_SYSKEYDOWN, WM_SYSKEYUP = 0x0104, 0x0105
+WM_MOUSEMOVE, WM_LBUTTONDOWN, WM_LBUTTONUP = 0x0200, 0x0201, 0x0202
+WM_RBUTTONDOWN, WM_RBUTTONUP = 0x0204, 0x0205
+WM_MBUTTONDOWN, WM_MBUTTONUP = 0x0207, 0x0208
+WM_MOUSEWHEEL, WM_MOUSEHWHEEL = 0x020A, 0x020E
+PM_REMOVE = 0x0001              # PeekMessage：取走消息
+SW_SHOWNA = 8                   # ShowWindow：显示并置顶但不激活
+SW_HIDE = 0                     # ShowWindow：隐藏
+SW_SHOW = 5                     # ShowWindow：正常显示并激活
+SW_RESTORE = 9                  # ShowWindow：恢复最小化/隐藏窗口
+SPI_GETSCREENSAVERRUNNING = 114 # SystemParametersInfo：系统屏保是否在跑
+
 __all__ = ["SM_XVIRTUALSCREEN", "SM_YVIRTUALSCREEN", "SM_CXVIRTUALSCREEN",
            "SM_CYVIRTUALSCREEN", "GW_HWNDNEXT", "GW_OWNER", "GWL_STYLE", "WS_CHILD",
-           "WS_CAPTION", "SMTO_NORMAL", "DIB_RGB_COLORS", "SRCCOPY",
-           "HALFTONE", "COLORONCOLOR", "WM_WORKERW_TRIGGER", "CREATE_NO_WINDOW",
+           "WS_CAPTION", "WS_POPUP", "WS_EX_TOPMOST", "WS_EX_TOOLWINDOW",
+           "SMTO_NORMAL", "DIB_RGB_COLORS", "SRCCOPY", "HALFTONE", "COLORONCOLOR",
+           "WM_WORKERW_TRIGGER", "CREATE_NO_WINDOW",
            "user32", "gdi32", "BITMAPINFO", "set_dpi_aware", "virtual_screen_rect",
            "find_wallpaper_hwnd", "create_bitmapinfo", "stretch_dibits", "draw_dib",
            "refresh_desktop", "client_rect", "send_message_timeout", "acquire_mutex",
            "release_mutex", "enum_top_windows", "get_last_error", "wintypes",
            "sample_pixels", "fullscreen_window", "window_classes", "window_rect",
-           "class_name", "window_title"]
+           "class_name", "window_title",
+           "idle_seconds", "cursor_pos", "saver_window_new", "saver_window_show", "saver_window_hide",
+           "saver_window_destroy", "saver_window_alive", "saver_window_rect",
+           "pump_messages", "saver_try_focus", "foreground_is", "foreground_hwnd",
+           "relinquish_foreground", "system_saver_running", "activate_existing_window"]
 
 
 class BITMAPINFOHEADER(ctypes.Structure):
@@ -121,6 +153,29 @@ _proto(user32, "RedrawWindow", wintypes.BOOL, [H, ctypes.c_void_p, wintypes.HRGN
 _proto(kernel32, "CreateMutexW", wintypes.HANDLE, [ctypes.c_void_p, wintypes.BOOL,
                                                    wintypes.LPCWSTR])
 _proto(kernel32, "CloseHandle", wintypes.BOOL, [wintypes.HANDLE])
+# --- v1.2.0：空闲检测 / 屏保窗口 ---
+_proto(user32, "GetLastInputInfo", wintypes.BOOL, [ctypes.c_void_p])
+_proto(kernel32, "GetTickCount", wintypes.DWORD, [])
+_proto(kernel32, "GetCurrentProcessId", wintypes.DWORD, [])
+_proto(kernel32, "GetCurrentThreadId", wintypes.DWORD, [])
+_proto(kernel32, "GetModuleHandleW", wintypes.HMODULE, [wintypes.LPCWSTR])
+_proto(user32, "RegisterClassExW", wintypes.WORD, [ctypes.c_void_p])
+_proto(user32, "CreateWindowExW", H, [wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPCWSTR,
+                                      wintypes.DWORD, I, I, I, I, H, H,
+                                      wintypes.HMODULE, ctypes.c_void_p])
+_proto(user32, "DestroyWindow", wintypes.BOOL, [H])
+_proto(user32, "ShowWindow", wintypes.BOOL, [H, I])
+_proto(user32, "SetWindowPos", wintypes.BOOL, [H, H, I, I, I, I, U])
+_proto(user32, "SetForegroundWindow", wintypes.BOOL, [H])
+_proto(user32, "AttachThreadInput", wintypes.BOOL, [wintypes.DWORD, wintypes.DWORD,
+                                                    wintypes.BOOL])
+_proto(user32, "PeekMessageW", wintypes.BOOL,
+       [ctypes.POINTER(wintypes.MSG), H, U, U, U])
+_proto(user32, "TranslateMessage", wintypes.BOOL, [ctypes.POINTER(wintypes.MSG)])
+_proto(user32, "DispatchMessageW", wintypes.LPARAM, [ctypes.POINTER(wintypes.MSG)])
+_proto(user32, "DefWindowProcW", wintypes.LPARAM, [H, U, wintypes.WPARAM, wintypes.LPARAM])
+_proto(user32, "GetCursorPos", wintypes.BOOL, [ctypes.POINTER(wintypes.POINT)])
+_proto(user32, "SystemParametersInfoW", wintypes.BOOL, [U, U, ctypes.c_void_p, U])
 
 
 def get_last_error() -> int:
@@ -396,3 +451,308 @@ def acquire_mutex(name: str) -> tuple[Optional[int], bool]:
 def release_mutex(handle: int) -> None:
     kernel32.CloseHandle(H(handle))
 
+
+# ==================== v1.2.0：空闲检测 + 全屏屏保窗口 ====================
+class LASTINPUTINFO(ctypes.Structure):
+    _fields_ = [("cbSize", wintypes.UINT), ("dwTime", wintypes.DWORD)]
+
+
+class WNDCLASSEXW(ctypes.Structure):
+    _fields_ = [("cbSize", wintypes.UINT), ("style", wintypes.UINT),
+                ("lpfnWndProc", ctypes.c_void_p), ("cbClsExtra", I),
+                ("cbWndExtra", I), ("hInstance", wintypes.HMODULE),
+                ("hIcon", wintypes.HANDLE), ("hCursor", wintypes.HANDLE),
+                ("hbrBackground", wintypes.HANDLE), ("lpszMenuName", wintypes.LPCWSTR),
+                ("lpszClassName", wintypes.LPCWSTR), ("hIconSm", wintypes.HANDLE)]
+
+
+WNDPROC = ctypes.WINFUNCTYPE(wintypes.LPARAM, H, U, wintypes.WPARAM, wintypes.LPARAM)
+_SAVER_CLASS = "DreamReloadSaver"
+_SAVER_REGISTERED = False
+_SAVER_PROC = None            # 必须一直持有：窗口过程地址被回收会立刻崩溃
+
+
+def _saver_proc(hwnd, msg, wparam, lparam):
+    """屏保窗口过程：自身只处理"点关闭就销毁"，其余交给系统默认处理。"""
+    if int(msg) == WM_CLOSE:
+        user32.DestroyWindow(hwnd)
+        return 0
+    return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
+
+
+def _register_saver_class() -> bool:
+    """注册屏保窗口类（进程内只注册一次）；失败返回 False，上层退化成不进屏保。"""
+    global _SAVER_REGISTERED, _SAVER_PROC
+    if _SAVER_REGISTERED:
+        return True
+    if _SAVER_PROC is None:
+        _SAVER_PROC = WNDPROC(_saver_proc)
+    try:
+        wc = WNDCLASSEXW()
+        wc.cbSize = ctypes.sizeof(WNDCLASSEXW)
+        wc.lpfnWndProc = ctypes.cast(_SAVER_PROC, ctypes.c_void_p)
+        wc.hInstance = kernel32.GetModuleHandleW(None)
+        wc.hbrBackground = wintypes.HANDLE(1)      # COLOR_BTNFACE+1，首帧前垫个底色
+        wc.lpszClassName = _SAVER_CLASS
+        if not user32.RegisterClassExW(ctypes.byref(wc)):
+            if get_last_error() != 1410:           # 1410 = 类已存在，重复注册无妨
+                return False
+    except (OSError, ValueError, AttributeError):
+        return False
+    _SAVER_REGISTERED = True
+    return True
+
+
+def idle_seconds() -> float:
+    """系统空闲秒数：距最近一次鼠标/键盘输入过了多久（本会话）。
+
+    锁屏（Win+L）、远程桌面断开会话时 GetLastInputInfo 可能失败或不走；
+    失败返回 0，上层就当"刚有输入"，宁可晚进屏保也不误伤。
+    """
+    info = LASTINPUTINFO()
+    info.cbSize = ctypes.sizeof(LASTINPUTINFO)
+    try:
+        if not user32.GetLastInputInfo(ctypes.byref(info)):
+            return 0.0
+        elapsed = (kernel32.GetTickCount() - info.dwTime) & 0xFFFFFFFF   # 49.7 天回绕
+    except (OSError, ValueError, AttributeError):
+        return 0.0
+    return elapsed / 1000.0
+
+
+def system_saver_running() -> bool:
+    """系统的屏幕保护是否正在运行（SystemParametersInfo 114）。读不到当否。"""
+    flag = wintypes.BOOL(0)
+    try:
+        if not user32.SystemParametersInfoW(SPI_GETSCREENSAVERRUNNING, 0,
+                                            ctypes.byref(flag), 0):
+            return False
+    except (OSError, ValueError, AttributeError):
+        return False
+    return bool(flag.value)
+
+
+def cursor_pos() -> tuple[int, int]:
+    """当前光标屏幕坐标 (x, y)，供屏保轮询判断鼠标是否移动。
+
+    取不到返回 (-1, -1)；坐标不可读时不应让屏保线程崩掉，上层只做相等比较。
+    """
+    pt = wintypes.POINT()
+    try:
+        if not user32.GetCursorPos(ctypes.byref(pt)):
+            return (-1, -1)
+        return (int(pt.x), int(pt.y))
+    except (OSError, ValueError, AttributeError):
+        return (-1, -1)
+
+
+def saver_window_new() -> int:
+    """建无边框、置顶、不占 Alt+Tab、盖满整个虚拟桌面的屏保窗口。返回 hwnd，0=失败。
+
+    必须在调用线程里建、也由该线程泵消息（窗口属于创建它的线程）。不主动抢焦点：
+    抢焦点会打断用户的背景程序，Win10/11 对这种"抢来的前台"还有弹回规则。
+    """
+    if not _register_saver_class():
+        return 0
+    try:
+        x, y, w, h = virtual_screen_rect()
+        hwnd = user32.CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, _SAVER_CLASS,
+                                      "DreamReload", WS_POPUP,
+                                      int(x), int(y), int(w), int(h),
+                                      None, None, kernel32.GetModuleHandleW(None), None)
+        hwnd = int(hwnd or 0)
+        if hwnd:
+            saver_window_show(hwnd)
+        return hwnd
+    except (OSError, ValueError, AttributeError):
+        return 0
+
+
+def saver_window_show(hwnd: int) -> None:
+    """盖满全屏、置顶、显示（不激活）。"""
+    if not hwnd:
+        return
+    try:
+        x, y, w, h = virtual_screen_rect()
+        # HWND_TOPMOST=-1；SWP_SHOWWINDOW=0x40 | SWP_FRAMECHANGED=0x20
+        user32.SetWindowPos(H(hwnd), H(-1), int(x), int(y), int(w), int(h), 0x0040 | 0x0020)
+        user32.ShowWindow(H(hwnd), SW_SHOWNA)
+        user32.InvalidateRect(H(hwnd), None, False)
+    except (OSError, ValueError, AttributeError):
+        pass
+
+
+def saver_window_hide(hwnd: int) -> None:
+    if not hwnd:
+        return
+    try:
+        user32.ShowWindow(H(hwnd), SW_HIDE)
+    except (OSError, ValueError, AttributeError):
+        pass
+
+
+def saver_window_destroy(hwnd: int) -> None:
+    if not hwnd:
+        return
+    try:
+        if user32.IsWindow(H(hwnd)):
+            user32.DestroyWindow(H(hwnd))
+    except (OSError, ValueError, AttributeError):
+        pass
+
+
+def saver_window_alive(hwnd: int) -> bool:
+    try:
+        return bool(hwnd) and bool(user32.IsWindow(H(hwnd)))
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
+def saver_window_rect(hwnd: int) -> tuple[int, int, int, int]:
+    """屏保窗口真实客户区 (0, 0, w, h)，直接当 GDI 目标矩形用。"""
+    return client_rect(hwnd)
+
+
+def saver_try_focus(hwnd: int) -> bool:
+    """屏保窗口拿不到键盘消息就侦测不到按键；这里试着把前台给自己一次。
+
+    只在"当前前台本来就是本程序/没有前台"时调用（见 saver.py），不会切走用户正在用的
+    程序。失败返回 False，上层靠光标移动 / GetLastInputInfo 兜底。
+    """
+    if not hwnd:
+        return False
+    try:
+        user32.SetForegroundWindow(H(hwnd))
+        return True
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
+def foreground_hwnd() -> int:
+    try:
+        return int(user32.GetForegroundWindow() or 0)
+    except (OSError, ValueError, AttributeError):
+        return 0
+
+
+def foreground_is(hwnd: int) -> bool:
+    """前台是不是这个窗口（屏保窗口不抢前台，所以通常为 False，仅作参考）。"""
+    return bool(hwnd) and foreground_hwnd() == int(hwnd)
+
+
+def relinquish_foreground(pid: int = 0) -> None:
+    """把前台焦点还给"不属于本进程"的窗口（退出屏保时用）。全程失败也不报错。"""
+    me = int(kernel32.GetCurrentProcessId())
+    skip = {me, int(pid or me)}
+    try:
+        fg = foreground_hwnd()
+        if fg:
+            owner = wintypes.DWORD(0)
+            user32.GetWindowThreadProcessId(H(fg), ctypes.byref(owner))
+            if int(owner.value) not in skip:
+                return                                   # 已经不在我们手里
+        target = 0
+        for hwnd in enum_top_windows(lambda h: bool(user32.IsWindowVisible(H(h)))):
+            owner = wintypes.DWORD(0)
+            user32.GetWindowThreadProcessId(H(hwnd), ctypes.byref(owner))
+            if int(owner.value) in skip:
+                continue
+            target = int(hwnd)
+            break
+        if not target:
+            target = int(user32.FindWindowW("Progman", None) or 0)
+        if not target:
+            return
+        this_thread = kernel32.GetCurrentThreadId()
+        target_thread = user32.GetWindowThreadProcessId(H(target), None)
+        attached = False
+        if target_thread and int(target_thread) != int(this_thread):
+            attached = bool(user32.AttachThreadInput(int(this_thread), int(target_thread), True))
+        try:
+            user32.SetForegroundWindow(H(target))
+        finally:
+            if attached:
+                user32.AttachThreadInput(int(this_thread), int(target_thread), False)
+    except (OSError, ValueError, AttributeError):
+        pass
+
+
+def activate_existing_window(title_prefix: str, exclude_class: str = "") -> bool:
+    """唤起已在运行的本程序主窗口（单实例被二次双击启动时用）。
+
+    枚举顶层窗口，找标题以 ``title_prefix`` 开头、类名不是 ``exclude_class`` 的那个；
+    恢复显示并置前。找不到或失败返回 False，绝不抛异常（新实例本来就要退出）。
+    """
+    found: list[int] = []
+
+    def _pred(hwnd: int) -> bool:
+        if not hwnd or not user32.IsWindow(H(hwnd)):
+            return False
+        if not window_title(hwnd).startswith(title_prefix):
+            return False
+        if exclude_class and class_name(hwnd) == exclude_class:
+            return False
+        found.append(hwnd)
+        return False
+
+    enum_top_windows(_pred)
+    if not found:
+        return False
+    target = found[0]
+    try:
+        user32.ShowWindow(H(target), SW_RESTORE)
+        if not user32.IsWindowVisible(H(target)):
+            user32.ShowWindow(H(target), SW_SHOW)
+        fg = int(user32.GetForegroundWindow() or 0)
+        target_thread = int(user32.GetWindowThreadProcessId(H(target), None) or 0)
+        fg_thread = int(user32.GetWindowThreadProcessId(H(fg), None) or 0) if fg else 0
+        attached = False
+        if target_thread and fg_thread and target_thread != fg_thread:
+            attached = bool(user32.AttachThreadInput(fg_thread, target_thread, True))
+        try:
+            user32.SetForegroundWindow(H(target))
+        finally:
+            if attached:
+                user32.AttachThreadInput(fg_thread, target_thread, False)
+        return True
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
+_INPUT_MESSAGES = {WM_KEYDOWN: "key", WM_SYSKEYDOWN: "key", WM_MOUSEMOVE: "mouse",
+                   WM_LBUTTONDOWN: "mouse", WM_LBUTTONUP: "mouse",
+                   WM_RBUTTONDOWN: "mouse", WM_RBUTTONUP: "mouse",
+                   WM_MBUTTONDOWN: "mouse", WM_MBUTTONUP: "mouse",
+                   WM_MOUSEWHEEL: "mouse", WM_MOUSEHWHEEL: "mouse"}
+
+
+def pump_messages(hwnd: int, wake_ms: int = 50) -> list[str]:
+    """处理该线程的消息，返回这段时间收到的输入类别（"mouse"/"key"/"close"）。
+
+    不调用 GetMessage（那会一直阻塞到有消息），每 wake_ms 醒一次；收到输入立即返回，
+    让上层尽快决定是否退出屏保。窗口不存在时直接返回空列表。
+    """
+    events: list[str] = []
+    if not hwnd:
+        return events
+    deadline = time.monotonic() + max(0, int(wake_ms)) / 1000.0
+    msg = wintypes.MSG()
+    try:
+        while True:
+            if user32.PeekMessageW(ctypes.byref(msg), H(hwnd), 0, 0, PM_REMOVE):
+                kind = _INPUT_MESSAGES.get(int(msg.message))
+                if kind:
+                    events.append(kind)
+                if int(msg.message) == WM_CLOSE:
+                    events.append("close")
+                user32.TranslateMessage(ctypes.byref(msg))
+                user32.DispatchMessageW(ctypes.byref(msg))
+                if events:
+                    break                    # 有输入/关闭：尽快交还控制权
+                continue
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(0.005)
+    except (OSError, ValueError, AttributeError):
+        pass
+    return events

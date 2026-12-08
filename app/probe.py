@@ -1,14 +1,17 @@
-# v1.1.0
+# v1.2.1
 """probe —— 用 vendor\\ffprobe.exe 探测视频信息，供界面显示与格式判定。
 
 对外接口：
     MediaInfo（数据类，含 .describe() 一行摘要）
     probe(path) -> MediaInfo
+    probe_info(info, path="") -> MediaInfo   # v1.2.1：界面已有结果时直接用，不再重复探测
 
 探测失败绝不抛异常，一律 ok=False + error 原因。ffprobe 不存在时 Player 只记
 警告、仍会起 ffmpeg 播放，所以「没放 ffprobe」不影响拖入即用。
 
 v1.1.0：多读出素材真实帧率（fps），音频对齐要用它把帧数换算成秒。
+v1.2.1：双槽——玩家那边有时已经拿到界面探测结果（ffprobe 或 ffmpeg -i 兜底），
+这里只负责在同一套规则下补齐缺的字段，不用再起一次 ffprobe。
 """
 
 from __future__ import annotations
@@ -18,6 +21,7 @@ import re
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Optional
 
 from . import config as cfg_mod
 from .win32 import CREATE_NO_WINDOW
@@ -51,6 +55,17 @@ class MediaInfo:
         return (f"{size} · {dur} · {rate}{self.vcodec or '?'} · "
                 f"{'有声' if self.has_audio else '无声'}"
                 f"{'，DreamScene 裸流' if self.is_raw_mpeg2 else ''}")
+
+
+def probe_info(info: Optional[MediaInfo], path: str = "") -> MediaInfo:
+    """按界面已探测到的结果补齐：ok 且有时长就原样返回；否则按 path 真正探测一次。
+
+    v1.2.1：两个槽共用这一份判定，避免同一文件在切换时重复起 ffprobe / ffmpeg。
+    从不抛异常（probe 本身保证）；info 为 None 或路径为空时返回 ok=False 的结果。
+    """
+    if info is not None and info.ok and info.duration_ms > 0:
+        return info
+    return probe(path or "")
 
 
 def probe(path: str) -> MediaInfo:

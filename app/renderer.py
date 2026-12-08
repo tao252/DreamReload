@@ -1,11 +1,13 @@
-# v1.1.0
+# v1.2.0
 """renderer —— 找到壁纸窗口（WorkerW），用 GDI StretchDIBits 把 BGRA 帧铺上去。
 
 对外接口：
     WallpaperRenderer().acquire() / .draw(frame_bgra, (w, h)) -> bool
                              .release(restore=True) / .is_ready / .size / .hwnd
                              .was_repainted() / .repaint_if_repainted(frame, size) -> bool
-                             .note_passive_repaint() / .passive_repaint
+                             .note_passive_repaint()
+                             .set_target(hwnd)                  # v1.2.0 屏保画布
+    TARGET_WALLPAPER / TARGET_SAVER            # 画到桌面壁纸层 / 画到屏保全屏窗口
 
 画面直接画进资源管理器自己的壁纸窗口，不用 Layered 透明窗口、也不用 Tk 全屏盖桌面，
 所以不额外占窗口、不挡鼠标、不碰 GPU。连续 3 帧绘制失败即认定句柄失效（典型场景
@@ -16,9 +18,13 @@ explorer 重建 WorkerW 都会发生），播放侧会看到画面变成静态�
 会记下几个采样点应有的颜色，was_repainted() 用 GetPixel 读回来比对，一旦不符就由
 播放侧把最近一帧原样糊回去 —— 不依赖「等下一帧」，因为卡住时可能根本没有下一帧。
 
-v1.1.0：新增 passive_repaint（全屏自动暂停时自愈线程要在背后悄悄补一帧，把桌面交还
-系统）。补画时按像素真实尺寸画、且不刷新采样点 —— 采样点跟着补画一起变回"我们画的"，
+v1.1.0：新增 note_passive_repaint（全屏自动暂停时自愈线程要在背后悄悄补一帧，把桌面
+交还系统）。补画时按像素真实尺寸画、且不刷新采样点 —— 采样点跟着补画一起变回"我们画的"，
 下一轮也就不会再判成"被重绘"，不会和全屏程序来回抢。
+
+v1.2.0：新增屏保画布 set_target(hwnd)。屏保 = 同一份解码与帧缓冲，换个窗口画：
+切到屏保时缓存 WorkerW 句柄（不重新查找、不重建解码），退出时用缓存句柄切回桌面壁纸层。
+屏保窗口下的像素采样判据同样有效：谁把"桌面"重绘了，自愈逻辑照样顶上去。
 """
 
 from __future__ import annotations
@@ -31,6 +37,8 @@ from . import win32
 
 FAIL_LIMIT = 3
 BPP = 32
+TARGET_WALLPAPER = "wallpaper"
+TARGET_SAVER = "saver"
 # 采样点用客户区比例表示，必须在未缩放（1:1）时才有意义
 GUARD_POINTS = ((0.20, 0.25), (0.50, 0.55), (0.78, 0.32), (0.35, 0.78))
 log = logging.getLogger("dr.render")
@@ -40,8 +48,10 @@ class WallpaperRenderer:
     """由播放线程和自愈线程共同调用，内部用 _lock 串行化 GDI 操作。"""
 
     def __init__(self) -> None:
+        self.target = TARGET_WALLPAPER
         self.hwnd: Optional[int] = None
         self.size: tuple[int, int] = (0, 0)                  # 虚拟桌面物理尺寸
+        self._wallpaper_hwnd: Optional[int] = None           # WorkerW 句柄（切屏保时缓存）
         self._dst: tuple[int, int, int, int] = (0, 0, 0, 0)  # 客户区绘制矩形
         self._bmi = None
         self._src: tuple[int, int] = (0, 0)                  # 当前 BITMAPINFO 描述的帧尺寸
@@ -57,17 +67,61 @@ class WallpaperRenderer:
             log.error("未找到壁纸窗口 WorkerW（资源管理器未就绪？稍后自动重试）")
             return False
         with self._lock:
-            self.hwnd = int(hwnd)
+            self._wallpaper_hwnd = int(hwnd)
             _, _, w, h = win32.virtual_screen_rect()
             self.size = (w, h)
-            self._dst = win32.client_rect(self.hwnd)
+            if self.target == TARGET_WALLPAPER:
+                self.hwnd = int(hwnd)
+                self._dst = win32.client_rect(self.hwnd)
+                self._bmi = None
+                self._src = (0, 0)
+                self._fails = 0
+                self._expect = None
+        if self.target == TARGET_WALLPAPER:
+            log.info("已接管壁纸窗口 hwnd=0x%X 虚拟桌面=%dx%d 客户区=%dx%d",
+                     self.hwnd, w, h, self._dst[2], self._dst[3])
+        return True
+
+    def set_target(self, hwnd: int) -> None:
+        """切换绘制目标（v1.2.0）：hwnd>0 = 屏保全屏窗口；hwnd=0 = 回到桌面壁纸层。
+
+        屏保窗口由外面的屏保线程创建，这里只登记"画到哪"，不抢焦点。
+        切回壁纸层时优先用缓存的 WorkerW 句柄，不重新查找（屏保退出要秒回）。
+        """
+        if hwnd:
+            with self._lock:
+                if self.target == TARGET_WALLPAPER and self.hwnd:
+                    self._wallpaper_hwnd = self.hwnd      # 记住 WorkerW，退出时直接用
+                self.target = TARGET_SAVER
+                self.hwnd = int(hwnd)
+                self._dst = win32.client_rect(self.hwnd)
+                self._bmi = None
+                self._src = (0, 0)
+                self._fails = 0
+                self._expect = None
+            log.info("绘制目标 → 屏保窗口 hwnd=0x%X 客户区=%dx%d",
+                     int(hwnd), self._dst[2], self._dst[3])
+            return
+        saved = None
+        with self._lock:
+            self.target = TARGET_WALLPAPER
+            saved = self._wallpaper_hwnd
+            self.hwnd = None
+            self._dst = (0, 0, 0, 0)
             self._bmi = None
             self._src = (0, 0)
             self._fails = 0
             self._expect = None
-        log.info("已接管壁纸窗口 hwnd=0x%X 虚拟桌面=%dx%d 客户区=%dx%d",
-                 self.hwnd, w, h, self._dst[2], self._dst[3])
-        return True
+        if saved and win32.saver_window_alive(saved):
+            with self._lock:
+                if self.target == TARGET_WALLPAPER and self.hwnd is None:
+                    self.hwnd = int(saved)
+                    self._dst = win32.client_rect(int(saved))
+                    self._bmi = None
+                    self._src = (0, 0)
+            log.info("绘制目标 → 桌面壁纸层（复用 WorkerW 0x%X）", int(saved))
+            return
+        self.acquire()
 
     def release(self, restore: bool = True) -> None:
         """把桌面还给资源管理器，再丢弃句柄缓存。
@@ -80,7 +134,9 @@ class WallpaperRenderer:
             hwnd = self.hwnd
             if hwnd and restore:
                 win32.refresh_desktop(hwnd)
+            self.target = TARGET_WALLPAPER
             self.hwnd = None
+            self._wallpaper_hwnd = None
             self.size = (0, 0)
             self._dst = (0, 0, 0, 0)
             self._bmi = None
@@ -143,7 +199,7 @@ class WallpaperRenderer:
 
         只是把采样点判据更新成当前真实像素（等于我们画上去的），并不真的绘制 ——
         桌面上那帧此前已经画过，回来后看起来就和补画过一模一样。用"先读后写"保证
-        每个 0.12 秒巡检周期最多触发一次，不会和全屏程序来回抢。
+        每个巡检周期最多触发一次，不会和全屏程序来回抢。
         """
         with self._lock:
             if not self.was_repainted():
@@ -173,7 +229,14 @@ class WallpaperRenderer:
             return False
         self._fails = 0
         self._rebuilt += 1
+        target = self.target
         log.warning("句柄失效，已重建（累计第 %d 次）", self._rebuilt)
-        self.release(restore=False)      # 重建期间不要把原壁纸糊上来
+        with self._lock:
+            self.hwnd = None
+            self._dst = (0, 0, 0, 0)
+            self._bmi = None
+            self._src = (0, 0)
+            self._expect = None
+        if target == TARGET_SAVER:
+            return False                 # 屏保窗口没了：交给上层退出屏保
         return self.acquire()
-
